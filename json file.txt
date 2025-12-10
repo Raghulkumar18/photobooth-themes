@@ -1,0 +1,248 @@
+"photos": [
+      { "x": 235, "y": 111, "w": 560, "h": 360 },
+      { "x": 235, "y": 490, "w": 560, "h": 350 },
+      { "x": 235, "y": 855, "w": 560, "h": 350 },
+      { "x": 235, "y": 1210, "w": 560, "h": 280 }
+    ]                                                                                            
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+# -*- coding: utf-8 -*-
+import os
+import time
+import cv2
+import json
+import base64
+import requests
+from datetime import timedelta
+from flask import Flask, render_template, request, redirect, session, jsonify, Response
+from PIL import Image
+import qrcode
+
+# ========================================================
+# FLASK APP
+# ========================================================
+app = Flask(__name__)
+app.secret_key = "ai_maayai_photobooth_offline"
+app.permanent_session_lifetime = timedelta(hours=5)
+
+# ========================================================
+# FOLDERS
+# ========================================================
+THEME_FOLDER = "static/themes"
+CAPTURE_FOLDER = "static/captures"
+RESULT_FOLDER = "static/result"
+
+os.makedirs(CAPTURE_FOLDER, exist_ok=True)
+os.makedirs(RESULT_FOLDER, exist_ok=True)
+
+# ========================================================
+# LOAD JSON THEMES
+# ========================================================
+def load_json_themes():
+    path = os.path.join(THEME_FOLDER, "theme_list.json")
+    with open(path, "r") as f:
+        return json.load(f)
+
+JSON_THEMES = load_json_themes()
+
+# ========================================================
+# CAMERA INIT
+# ========================================================
+CAMERA_INDEX = 0
+camera = cv2.VideoCapture(CAMERA_INDEX)
+camera.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
+camera.set(cv2.CAP_PROP_FRAME_WIDTH, 1280)
+camera.set(cv2.CAP_PROP_FRAME_HEIGHT, 720)
+camera.set(cv2.CAP_PROP_FPS, 30)
+
+def gen_frames():
+    while True:
+        success, frame = camera.read()
+        if not success:
+            continue
+        ret, buffer = cv2.imencode('.jpg', frame)
+        yield (b'--frame\r\nContent-Type: image/jpeg\r\n\r\n' +
+               buffer.tobytes() + b'\r\n')
+
+@app.route("/video_feed")
+def video_feed():
+    return Response(gen_frames(), mimetype='multipart/x-mixed-replace; boundary=frame')
+
+# ========================================================
+# IMAGE BUILDER
+# ========================================================
+def build_final(frame_file, slots, captures):
+    frame = Image.open(os.path.join(THEME_FOLDER, frame_file)).convert("RGBA")
+    safe = captures.copy()
+
+    # If fewer images captured, repeat last one
+    while len(safe) < len(slots):
+        safe.append(safe[-1])
+
+    for i, slot in enumerate(slots):
+        img = Image.open(safe[i]).convert("RGBA")
+        img = img.resize((slot["w"], slot["h"]))
+        frame.paste(img, (slot["x"], slot["y"]), img)
+
+    output = os.path.join(RESULT_FOLDER, "final.png")
+    frame.save(output)
+    return output
+
+# ========================================================
+# QR GENERATOR
+# ========================================================
+def make_qr(data):
+    qr = qrcode.QRCode(
+        version=1,
+        error_correction=qrcode.constants.ERROR_CORRECT_H,
+        box_size=10,
+        border=4,
+    )
+    qr.add_data(data)
+    qr.make(fit=True)
+    return qr.make_image(fill_color="black", back_color="white")
+
+# ========================================================
+# IMGBB UPLOAD
+# ========================================================
+IMGBB_API_KEY = "655e86b576d796f5f736bca4f1c8b3fb"   # ? REPLACE THIS
+
+def upload_to_imgbb(image_path):
+    with open(image_path, "rb") as file:
+        encoded = base64.b64encode(file.read())
+
+    url = "https://api.imgbb.com/1/upload"
+    payload = {
+        "key": IMGBB_API_KEY,
+        "image": encoded
+    }
+
+    response = requests.post(url, data=payload)
+    data = response.json()
+
+    return data["data"]["url"]  # Direct public URL
+
+# ========================================================
+# ROUTES
+# ========================================================
+@app.route("/")
+def home():
+    return redirect("/themes")
+
+@app.route("/themes")
+def themes_page():
+    # Show all themes for now
+    return render_template("themes.html", themes=JSON_THEMES)
+
+@app.route("/select_theme", methods=["POST"])
+def select_theme():
+    theme_name = request.form["theme"]
+    session["theme"] = theme_name
+
+    theme = next((t for t in JSON_THEMES if t["name"] == theme_name), None)
+    if not theme:
+        return "Theme not found", 400
+
+    session["required"] = theme["total"]
+    session["captures"] = []
+
+    return redirect("/camera")
+
+@app.route("/camera")
+def camera_page():
+    if "theme" not in session:
+        return redirect("/themes")
+
+    captures = session.get("captures", [])
+    total = session.get("required", 1)
+
+    return render_template("camera.html", count=len(captures) + 1, total=total)
+
+# ========================================================
+# CAPTURE IMAGE
+# ========================================================
+@app.route("/capture_frame_server", methods=["POST"])
+def capture_frame_server():
+    success, frame = camera.read()
+    if not success:
+        return jsonify({"status": "error"}), 500
+
+    filename = f"user_{int(time.time())}.png"
+    filepath = os.path.join(CAPTURE_FOLDER, filename)
+    cv2.imwrite(filepath, frame)
+
+    session["last"] = filepath
+    return jsonify({"status": "ok", "file": filename})
+
+@app.route("/preview")
+def preview():
+    return render_template("preview.html", img="/" + session["last"])
+
+@app.route("/accept_shot", methods=["POST"])
+def accept_shot():
+    captures = session.get("captures", [])
+    captures.append(session["last"])
+    session["captures"] = captures
+
+    if len(captures) >= session.get("required", 1):
+        return redirect("/final_process")
+
+    return redirect("/camera")
+
+# ========================================================
+# FINAL PROCESS
+# ========================================================
+@app.route("/final_process")
+def final_process():
+    theme_name = session.get("theme")
+    captures = session.get("captures", [])
+
+    theme = next((t for t in JSON_THEMES if t["name"] == theme_name), None)
+    if not theme:
+        return "Invalid theme"
+
+    # Build final image
+    final_path = build_final(theme["file"], theme["photos"], captures)
+
+    # Try uploading to ImgBB
+    public_url = upload_to_imgbb(final_path)
+
+    # If upload fails ? fallback to local hotspot
+    if public_url is None:
+        public_url = f"http://{request.host}/static/result/final.png"
+
+    # Create QR Code
+    qr_img = make_qr(public_url)
+    qr_path = "static/result/qr.png"
+    qr_img.save(qr_path)
+
+    # Render final page
+    return render_template(
+        "final.html",
+        final="/static/result/final.png",
+        qr="/static/result/qr.png",
+        link=public_url
+    )
+
+# ========================================================
+# RUN SERVER
+# ========================================================
+if __name__ == "__main__":
+    app.run(host="0.0.0.0", port=5000, debug=False)
+
+http://192.168.68.109:5000/static/themes/theme_list.json
